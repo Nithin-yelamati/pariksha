@@ -1,0 +1,30 @@
+[project]
+name = "pariksha"
+version = "0.1.0"
+description = "Free multi-agent AI code reviewer for GitHub PRs, built on an MCP server"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Nithin Yelamati" }]
+license = { text = "MIT" }
+dependencies = ["mcp>=2,<3"]
+
+[project.optional-dependencies]
+checks = ["ruff", "pytest"]
+
+[project.scripts]
+pariksha-mcp = "reviewer_mcp.server:main"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["examples"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["reviewer_mcp", "pr_agents"]

@@ -1,0 +1,151 @@
+"""Offline tests: no GitHub or LLM calls are made (both are faked)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import textwrap
+
+import pytest
+
+from pr_agents import orchestrator
+from pr_agents.llm import extract_json
+from reviewer_mcp import github_api, local_checks
+from reviewer_mcp.diff_utils import annotate_patch, commentable_lines, should_skip
+from reviewer_mcp.server import mcp
+
+PATCH = textwrap.dedent("""\
+    @@ -1,4 +1,6 @@
+     def divide(a, b):
+    -    return a / b
+    +    if b == 0:
+    +        return None
+    +    return a / b
+    +API_KEY = "sk-live-123"
+     # end
+    \\ No newline at end of file""")
+
+
+def test_diff_line_numbers():
+    assert commentable_lines(PATCH) == {1, 2, 3, 4, 5, 6}
+    annotated = annotate_patch(PATCH)
+    assert "    2 +     if b == 0:" in annotated
+    assert "      -     return a / b" in annotated
+    assert "No newline" not in annotated
+
+
+def test_skip_noise_files():
+    assert should_skip("package-lock.json")
+    assert should_skip("web/dist/app.min.js")
+    assert not should_skip("src/app.py")
+
+
+@pytest.mark.parametrize("reply", [
+    '{"a": 1}',
+    '```json\n{"a": 1}\n```',
+    'Sure! Here you go:\n{"a": 1}\nHope it helps',
+])
+def test_extract_json(reply):
+    assert extract_json(reply) == {"a": 1}
+
+
+@pytest.fixture
+def fake_repo(tmp_path, monkeypatch):
+    """A local checkout with a lint error and a failing test."""
+    (tmp_path / "calc.py").write_text(
+        "import os\n\ndef divide(a, b):\n    if b == 0:\n        return None\n"
+        "    return a / b\nAPI_KEY = 'sk-live-123'\n"
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "import sys, pathlib\nsys.path.insert(0, str(pathlib.Path(__file__).parent.parent))\n"
+        "from calc import divide\n\ndef test_zero():\n    assert divide(1, 0) == 0\n"
+    )
+    monkeypatch.setenv("PARIKSHA_WORKSPACE", str(tmp_path))
+    return tmp_path
+
+
+def test_local_checks(fake_repo):
+    lint = local_checks.run_linter(str(fake_repo), ["calc.py"])
+    assert "issues found" in lint or "skipped" in lint
+    tests = local_checks.run_tests(str(fake_repo))
+    assert tests.startswith("TESTS: FAILED")
+
+
+def test_workspace_boundary(fake_repo):
+    with pytest.raises(ValueError):
+        local_checks.safe_path("/etc")
+
+
+def test_full_review_offline(fake_repo, monkeypatch):
+    posted = {}
+    monkeypatch.setattr(github_api, "get_pr", lambda r, n: {
+        "title": "Handle divide by zero", "body": "Fixes crash", "user": {"login": "nithin"},
+        "head": {"sha": "abc123", "ref": "fix"}, "base": {"ref": "main"}})
+    monkeypatch.setattr(github_api, "get_pr_files", lambda r, n: [
+        {"filename": "calc.py", "status": "modified", "additions": 4, "deletions": 1,
+         "patch": PATCH},
+        {"filename": "package-lock.json", "status": "modified", "additions": 900,
+         "deletions": 10, "patch": "@@ -1 +1 @@\n-x\n+y"}])
+    monkeypatch.setattr(github_api, "get_file", lambda r, p, ref="": "def helper():\n    pass\n")
+
+    def fake_review(repo, number, sha, body, comments):
+        posted.update(sha=sha, body=body, comments=comments)
+        return {"html_url": "https://github.com/x/y/pull/1#review"}
+
+    monkeypatch.setattr(github_api, "create_review", fake_review)
+
+    calls = []
+
+    def fake_llm(system, user, **kw):
+        calls.append(system.split("\n")[0])
+        if "PLANNER" in system:
+            return {"summary": "Guards divide()", "risk": "medium",
+                    "agents": ["bugs", "security"], "extra_files": ["utils.py"], "focus": "zero"}
+        if "BUG HUNTER" in system:
+            assert "TESTS: FAILED" in user  # agents see real tool evidence
+            return {"findings": [
+                {"file": "calc.py", "line": 3, "severity": "medium", "title": "Returns None",
+                 "explanation": "Test expects 0", "suggestion": "return 0"},
+                {"file": "calc.py", "line": 99, "severity": "low", "title": "Out of diff",
+                 "explanation": "x", "suggestion": ""}]}
+        if "SECURITY" in system:
+            return {"findings": [{"file": "calc.py", "line": 5, "severity": "high",
+                    "title": "Hard-coded API key", "explanation": "Secret in source",
+                    "suggestion": "Use os.environ"}]}
+        if "VERIFIER" in system:
+            return {"keep": [{"id": 0, "severity": "medium"}, {"id": 2, "severity": "high"}],
+                    "rejected": [{"id": 1, "reason": "speculative"}], "verdict": "Needs fixes."}
+        raise AssertionError(system)
+
+    result = asyncio.run(orchestrator.review_pr(
+        "x/y", 1, repo_path=str(fake_repo), server=mcp, llm=fake_llm, log=lambda m: None))
+
+    assert [f["title"] for f in result.findings] == ["Hard-coded API key", "Returns None"]
+    assert result.rejected == 1
+    assert posted["sha"] == "abc123"
+    assert {c["line"] for c in posted["comments"]} == {3, 5}
+    assert "Pariksha AI Review" in posted["body"]
+    assert len(calls) == 4  # planner, 2 specialists, verifier
+
+
+def test_post_review_moves_bad_lines_to_summary(monkeypatch):
+    sent = {}
+    monkeypatch.setattr(github_api, "get_pr", lambda r, n: {"head": {"sha": "s"}})
+    monkeypatch.setattr(github_api, "get_pr_files", lambda r, n: [
+        {"filename": "calc.py", "patch": PATCH}])
+    monkeypatch.setattr(github_api, "create_review",
+                        lambda *a: sent.update(body=a[3], comments=a[4]) or {"html_url": "u"})
+
+    async def go():
+        from mcp import Client
+        async with Client(mcp) as c:
+            r = await c.call_tool("post_review", {
+                "repo": "x/y", "number": 1, "summary": "S",
+                "comments": [{"path": "calc.py", "line": 2, "body": "ok"},
+                             {"path": "calc.py", "line": 50, "body": "far away"}]})
+            return json.loads(r.content[0].text)
+
+    out = asyncio.run(go())
+    assert out["inline_comments"] == 1
+    assert "calc.py:50" in sent["body"]

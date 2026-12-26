@@ -1,0 +1,63 @@
+# Pariksha AI review - runs on every pull request.
+#
+# Use it in ANY repo: copy this file to <that repo>/.github/workflows/ and add
+# GROQ_API_KEY (and optionally GEMINI_API_KEY) under Settings -> Secrets -> Actions.
+# Change PARIKSHA_REPO below if you forked Pariksha under another name.
+
+name: Pariksha AI Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pariksha-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PARIKSHA_REPO: Nithin-yelamati/pariksha
+
+jobs:
+  review:
+    # Forked PRs get no secrets, so skip them (and drafts).
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the PR code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: target
+
+      - name: Check out Pariksha
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PARIKSHA_REPO }}
+          path: pariksha
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          pip install -r pariksha/requirements.txt
+          if [ -f target/requirements.txt ]; then pip install -r target/requirements.txt || true; fi
+
+      - name: Run the agent team
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PARIKSHA_WORKSPACE: ${{ github.workspace }}/target
+        run: |
+          python pariksha/review.py "${{ github.repository }}" "${{ github.event.pull_request.number }}" \
+            --repo-path target --out review.md
+          cat review.md >> "$GITHUB_STEP_SUMMARY"
