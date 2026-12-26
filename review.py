@@ -57,7 +57,8 @@ def main() -> int:
 
     try:
         result = asyncio.run(
-            review_pr(args.repo, args.pr, repo_path=repo_path, dry_run=args.dry_run)
+            review_pr(args.repo, args.pr, repo_path=repo_path, dry_run=args.dry_run,
+                      log=lambda m: print(m, flush=True))
         )
     except BaseException as e:  # show a readable error, not a traceback
         if isinstance(e, KeyboardInterrupt):

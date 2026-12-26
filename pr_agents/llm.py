@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -73,7 +74,11 @@ def configured_providers() -> list[Provider]:
     return out
 
 
-def _post(p: Provider, payload: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
+def _log(msg: str) -> None:
+    print(f"   [llm] {msg}", file=sys.stderr, flush=True)
+
+
+def _post(p: Provider, payload: dict[str, Any], timeout: int = 90) -> dict[str, Any]:
     headers = {"Content-Type": "application/json", "User-Agent": "pariksha-ai-reviewer"}
     if p.key:
         headers["Authorization"] = f"Bearer {p.key}"
@@ -118,8 +123,10 @@ def chat(system: str, user: str, *, max_tokens: int = 3000, temperature: float =
             payload["reasoning_effort"] = p.reasoning_effort
 
         for attempt in range(3):
+            started = time.monotonic()
             try:
                 data = _post(p, payload)
+                _log(f"{p.name}/{p.model} answered in {time.monotonic() - started:.1f}s")
                 content = (data.get("choices") or [{}])[0].get("message", {}).get("content")
                 if content and content.strip():
                     return content
@@ -127,6 +134,7 @@ def chat(system: str, user: str, *, max_tokens: int = 3000, temperature: float =
                 break
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", "replace")[:400]
+                _log(f"{p.name}/{p.model} HTTP {e.code}: {body[:200]}")
                 if e.code == 400 and "reasoning" in body.lower() and "reasoning_effort" in payload:
                     payload.pop("reasoning_effort")  # model doesn't support it; retry plainly
                     continue
@@ -141,6 +149,7 @@ def chat(system: str, user: str, *, max_tokens: int = 3000, temperature: float =
                 errors.append(f"{p.name} HTTP {e.code}: {body}")
                 break
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+                _log(f"{p.name}/{p.model} error after {time.monotonic() - started:.1f}s: {e}")
                 if attempt < 1:
                     time.sleep(3)
                     continue

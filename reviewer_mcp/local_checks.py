@@ -47,7 +47,8 @@ def run_linter(repo_path: str, files: list[str]) -> str:
         cmd = [sys.executable, "-m", "ruff"]
     cmd += ["check", "--output-format=concise", "--no-cache", *py_files]
     try:
-        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120, check=False)
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120, check=False,
+                              stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         return "LINT: skipped (ruff not installed - pip install ruff)"
     except subprocess.TimeoutExpired:
@@ -77,7 +78,7 @@ def run_tests(repo_path: str, timeout_seconds: int = 300) -> str:
            "--maxfail=20", "-rfE"]
     try:
         proc = subprocess.run(
-            cmd, cwd=root, capture_output=True, text=True, check=False,
+            cmd, cwd=root, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
             timeout=max(10, int(timeout_seconds)),
         )
     except subprocess.TimeoutExpired:
