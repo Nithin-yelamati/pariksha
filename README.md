@@ -117,12 +117,12 @@ Then ask: *"Review PR #3 in Nithin-yelamati/ai-agent and post your comments."*
 
 ## Free LLMs with automatic fallback
 
-Providers are tried in order. If one hits a rate limit or is down, the next one takes over.
+Providers and models are tried in order. If a model is rate-limited, overloaded or slow, the next one takes over, and a busy model is skipped for 5 minutes.
 
 | Provider | Default model | Override |
 |---|---|---|
-| Groq | `openai/gpt-oss-120b` | `GROQ_MODEL` |
-| Gemini | `gemini-flash-latest` | `GEMINI_MODEL` |
+| Groq | `openai/gpt-oss-120b`, then `openai/gpt-oss-20b` | `GROQ_MODEL` (comma list) |
+| Gemini | `gemini-flash-latest`, then `gemini-flash-lite-latest` | `GEMINI_MODEL` (comma list) |
 | Any OpenAI-compatible API (your own LLM router, Ollama, OpenRouter…) | — | `CUSTOM_LLM_URL`, `CUSTOM_LLM_MODEL` |
 
 One review uses about 5–7 LLM calls (planner, up to 3 specialists, verifier), well within free daily limits.
