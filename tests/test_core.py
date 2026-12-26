@@ -149,3 +149,28 @@ def test_post_review_moves_bad_lines_to_summary(monkeypatch):
     out = asyncio.run(go())
     assert out["inline_comments"] == 1
     assert "calc.py:50" in sent["body"]
+
+
+def test_llm_falls_back_to_next_model(monkeypatch):
+    import io
+    import urllib.error
+
+    from pr_agents import llm
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_MODEL", "busy-model,good-model")
+    llm._SICK.clear()
+    tried = []
+
+    def fake_post(p, payload, timeout=60):
+        tried.append(payload["model"])
+        if payload["model"] == "busy-model":
+            raise urllib.error.HTTPError("u", 503, "busy", {}, io.BytesIO(b"high demand"))
+        return {"choices": [{"message": {"content": "OK"}}]}
+
+    monkeypatch.setattr(llm, "_post", fake_post)
+    assert llm.chat("s", "u") == "OK"
+    assert tried == ["busy-model", "good-model"]
+    assert llm.chat("s", "u") == "OK"  # busy model is now skipped first
+    assert tried[-1] == "good-model" and tried[2] == "good-model"

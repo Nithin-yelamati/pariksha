@@ -35,18 +35,21 @@ class Provider:
         return os.environ.get(self.key_env) or None
 
     @property
-    def model(self) -> str:
-        return os.environ.get(self.model_env) or self.default_model
+    def models(self) -> list[str]:
+        """Comma-separated list in the env var (or default); tried in order."""
+        raw = os.environ.get(self.model_env) or self.default_model
+        return [m.strip() for m in raw.split(",") if m.strip()]
 
 
 PROVIDERS: dict[str, Provider] = {
     "groq": Provider(
         "groq", "https://api.groq.com/openai/v1/chat/completions",
-        "GROQ_API_KEY", "GROQ_MODEL", "openai/gpt-oss-120b", reasoning_effort="low",
+        "GROQ_API_KEY", "GROQ_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b", reasoning_effort="low",
     ),
     "gemini": Provider(
         "gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-        "GEMINI_API_KEY", "GEMINI_MODEL", "gemini-flash-latest", reasoning_effort="low",
+        "GEMINI_API_KEY", "GEMINI_MODEL", "gemini-flash-latest,gemini-flash-lite-latest",
+        reasoning_effort="low",
     ),
     # Plug in anything OpenAI-compatible: your own LLM router, OpenRouter, Ollama, ...
     "custom": Provider(
@@ -78,7 +81,7 @@ def _log(msg: str) -> None:
     print(f"   [llm] {msg}", file=sys.stderr, flush=True)
 
 
-def _post(p: Provider, payload: dict[str, Any], timeout: int = 90) -> dict[str, Any]:
+def _post(p: Provider, payload: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
     headers = {"Content-Type": "application/json", "User-Agent": "pariksha-ai-reviewer"}
     if p.key:
         headers["Authorization"] = f"Bearer {p.key}"
@@ -103,59 +106,74 @@ def _retry_after(err: urllib.error.HTTPError, body: str) -> float:
     return 10.0
 
 
+_SICK: dict[str, float] = {}  # "provider/model" -> time it last failed with 5xx/timeout
+SICK_SECONDS = 300
+
+
+def _candidates() -> list[tuple[Provider, str]]:
+    """Every (provider, model) pair to try, healthy ones first."""
+    pairs = [(p, m) for p in configured_providers() for m in p.models]
+    now = time.monotonic()
+    healthy = [x for x in pairs if now - _SICK.get(f"{x[0].name}/{x[1]}", -1e9) > SICK_SECONDS]
+    return healthy + [x for x in pairs if x not in healthy]
+
+
 def chat(system: str, user: str, *, max_tokens: int = 3000, temperature: float = 0.1) -> str:
-    """Send one chat request, falling back across providers. Returns the reply text."""
-    providers = configured_providers()
-    if not providers:
+    """Send one chat request, falling back across providers AND models. Returns the reply text."""
+    candidates = _candidates()
+    if not candidates:
         raise LLMError(
             "No LLM configured. Set GROQ_API_KEY and/or GEMINI_API_KEY "
             "(both have free tiers), or CUSTOM_LLM_URL + CUSTOM_LLM_MODEL."
         )
     errors: list[str] = []
-    for p in providers:
-        payload: dict[str, Any] = {
-            "model": p.model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-        }
-        if p.reasoning_effort:
-            payload["reasoning_effort"] = p.reasoning_effort
+    for round_no in range(2):  # second round gives busy models a moment to recover
+        if round_no:
+            time.sleep(10)
+        for p, model in candidates:
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "system", "content": system},
+                             {"role": "user", "content": user}],
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+            if p.reasoning_effort:
+                payload["reasoning_effort"] = p.reasoning_effort
+            name = f"{p.name}/{model}"
 
-        for attempt in range(3):
-            started = time.monotonic()
-            try:
-                data = _post(p, payload)
-                _log(f"{p.name}/{p.model} answered in {time.monotonic() - started:.1f}s")
-                content = (data.get("choices") or [{}])[0].get("message", {}).get("content")
-                if content and content.strip():
-                    return content
-                errors.append(f"{p.name}: empty reply")
-                break
-            except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", "replace")[:400]
-                _log(f"{p.name}/{p.model} HTTP {e.code}: {body[:200]}")
-                if e.code == 400 and "reasoning" in body.lower() and "reasoning_effort" in payload:
-                    payload.pop("reasoning_effort")  # model doesn't support it; retry plainly
-                    continue
-                if e.code == 429:
-                    wait = _retry_after(e, body)
-                    if wait <= 30 and attempt < 2:
-                        time.sleep(wait + 0.5)
+            for _attempt in range(3):
+                started = time.monotonic()
+                try:
+                    data = _post(p, payload)
+                    _log(f"{name} answered in {time.monotonic() - started:.1f}s")
+                    content = (data.get("choices") or [{}])[0].get("message", {}).get("content")
+                    if content and content.strip():
+                        _SICK.pop(name, None)
+                        return content
+                    errors.append(f"{name}: empty reply")
+                    break
+                except urllib.error.HTTPError as e:
+                    body = e.read().decode("utf-8", "replace")[:400]
+                    _log(f"{name} HTTP {e.code}: {' '.join(body.split())[:160]}")
+                    if e.code == 400 and "reasoning" in body.lower() and "reasoning_effort" in payload:
+                        payload.pop("reasoning_effort")  # model doesn't support it; retry plainly
                         continue
-                elif e.code >= 500 and attempt < 2:
-                    time.sleep(3)
-                    continue
-                errors.append(f"{p.name} HTTP {e.code}: {body}")
-                break
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
-                _log(f"{p.name}/{p.model} error after {time.monotonic() - started:.1f}s: {e}")
-                if attempt < 1:
-                    time.sleep(3)
-                    continue
-                errors.append(f"{p.name}: {e}")
-                break
-    raise LLMError("All LLM providers failed:\n" + "\n".join(errors))
+                    if e.code == 429:
+                        wait = _retry_after(e, body)
+                        if wait <= 20:
+                            time.sleep(wait + 0.5)
+                            continue
+                    if e.code >= 500:
+                        _SICK[name] = time.monotonic()  # busy: move on to the next model now
+                    errors.append(f"{name} HTTP {e.code}")
+                    break
+                except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+                    _log(f"{name} error after {time.monotonic() - started:.1f}s: {e}")
+                    _SICK[name] = time.monotonic()
+                    errors.append(f"{name}: {e}")
+                    break
+    raise LLMError("All LLM providers failed:\n" + "\n".join(errors[-8:]))
 
 
 def extract_json(text: str) -> Any:
