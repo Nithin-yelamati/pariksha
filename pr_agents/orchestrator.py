@@ -6,9 +6,11 @@ quality; each may ask for more files once) -> VERIFIER -> post_review via MCP.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -165,6 +167,7 @@ async def review_pr(
         header = (f"PR title: {pr['title']}\nPR description: {pr['body'][:1500] or '(none)'}\n"
                   f"Changed files: {', '.join(sorted(changed))}\n")
 
+        started_all = time.monotonic()
         # 1) PLANNER decides which agents run and which extra files to read.
         try:
             plan = llm(prompts.PLANNER, header + "\nDIFF:\n" + diff, max_tokens=1500)
@@ -175,7 +178,8 @@ async def review_pr(
             plan = {}
         agents = [a for a in _as_list(plan.get("agents")) if a in prompts.SPECIALISTS]
         agents = agents or list(prompts.SPECIALISTS)
-        note(f"🧭 Planner: risk={plan.get('risk', '?')} · agents={agents}")
+        note(f"🧭 Planner: risk={plan.get('risk', '?')} · agents={agents} "
+             f"({time.monotonic() - started_all:.0f}s)")
 
         context: dict[str, str] = {}
 
@@ -212,22 +216,36 @@ async def review_pr(
                 parts.append(f"\nTOOL RESULTS:\n{lint}\n\n{tests}")
             return "\n".join(parts)
 
-        # 3) SPECIALISTS - each can request more files once (agentic tool use).
+        # 3) SPECIALISTS run IN PARALLEL; each can request more files once (agentic tool use).
         findings: list[dict[str, Any]] = []
-        for agent in agents:
-            try:
-                out = llm(prompts.SPECIALISTS[agent], evidence())
-                wanted = [p for p in _as_list(out.get("need_files") if isinstance(out, dict)
-                          else None) if p not in context]
+        t0 = time.monotonic()
+
+        async def ask(agent: str) -> Any:
+            return await asyncio.to_thread(llm, prompts.SPECIALISTS[agent], evidence())
+
+        first = await asyncio.gather(*(ask(a) for a in agents), return_exceptions=True)
+        outputs: dict[str, Any] = dict(zip(agents, first, strict=True))
+
+        retry: list[str] = []
+        for agent, out in outputs.items():
+            if isinstance(out, dict):
+                wanted = [p for p in _as_list(out.get("need_files")) if p not in context]
                 if wanted:
                     note(f"🔁 {agent} agent asked for {wanted}")
                     await read_context(wanted, 2)
-                    out = llm(prompts.SPECIALISTS[agent], evidence())
-                got = _normalize(out, agent, changed)
-                findings += got
-                note(f"🤖 {AGENT_LABEL[agent]} agent: {len(got)} finding(s)")
-            except Exception as e:  # noqa: BLE001
-                note(f"⚠️ {agent} agent failed: {e}")
+                    retry.append(agent)
+        if retry:
+            again = await asyncio.gather(*(ask(a) for a in retry), return_exceptions=True)
+            outputs.update(zip(retry, again, strict=True))
+
+        for agent, out in outputs.items():
+            if isinstance(out, BaseException):
+                note(f"⚠️ {agent} agent failed: {out}")
+                continue
+            got = _normalize(out, agent, changed)
+            findings += got
+            note(f"🤖 {AGENT_LABEL[agent]} agent: {len(got)} finding(s)")
+        note(f"⏱️ Specialists finished together in {time.monotonic() - t0:.0f}s")
 
         # 4) VERIFIER filters false positives and duplicates.
         kept: list[dict[str, Any]] = []
@@ -256,6 +274,7 @@ async def review_pr(
             note(f"✅ Verifier kept {len(kept)}, filtered {rejected}")
         else:
             verdict = "No issues found by the specialist agents."
+        note(f"⏱️ AI review took {time.monotonic() - started_all:.0f}s in total")
 
         kept.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], f["file"], f["line"]))
         summary = _render_summary(plan, kept, rejected, verdict, lint, tests, agents)
