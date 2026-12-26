@@ -174,3 +174,50 @@ def test_llm_falls_back_to_next_model(monkeypatch):
     assert tried == ["busy-model", "good-model"]
     assert llm.chat("s", "u") == "OK"  # busy model is now skipped first
     assert tried[-1] == "good-model" and tried[2] == "good-model"
+
+
+def _fake_pr(monkeypatch, posted):
+    monkeypatch.setattr(github_api, "get_pr", lambda r, n: {
+        "title": "t", "body": "", "user": {"login": "n"},
+        "head": {"sha": "s", "ref": "b"}, "base": {"ref": "main"}})
+    monkeypatch.setattr(github_api, "get_pr_files", lambda r, n: [
+        {"filename": "calc.py", "status": "modified", "additions": 4, "deletions": 1, "patch": PATCH}])
+    monkeypatch.setattr(github_api, "create_review",
+                        lambda *a: posted.append(a[3]) or {"html_url": "u"})
+
+
+def test_all_agents_failing_posts_nothing_and_raises(monkeypatch):
+    posted = []
+    _fake_pr(monkeypatch, posted)
+
+    def no_key(system, user, **kw):
+        raise RuntimeError("No LLM configured")
+
+    with pytest.raises(orchestrator.ReviewFailed, match="No LLM configured"):
+        asyncio.run(orchestrator.review_pr("x/y", 1, server=mcp, llm=no_key, log=lambda m: None))
+    assert posted == []  # never a fake "no problems found"
+
+
+def test_partial_failure_is_reported_not_hidden(monkeypatch):
+    posted = []
+    _fake_pr(monkeypatch, posted)
+
+    def flaky(system, user, **kw):
+        if "PLANNER" in system:
+            return {"agents": ["bugs", "security"]}
+        if "SECURITY" in system:
+            raise RuntimeError("503 busy")
+        return {"findings": []}
+
+    asyncio.run(orchestrator.review_pr("x/y", 1, server=mcp, llm=flaky, log=lambda m: None))
+    body = posted[0]
+    assert "Partial review" in body and "Security" in body
+    assert "No problems worth flagging" not in body
+
+
+def test_test_output_drops_progress_dots(fake_repo):
+    (fake_repo / "tests" / "test_calc.py").write_text("def test_ok():\n    assert True\n")
+    out = local_checks.run_tests(str(fake_repo))
+    assert out.startswith("TESTS: passed") and "1 passed" in out
+    assert not any(set(line.split("[")[0].strip()) <= set(".sFExX") and line.strip()
+                   for line in out.splitlines()[1:] if "%" in line)

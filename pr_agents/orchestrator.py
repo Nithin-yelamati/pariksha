@@ -36,6 +36,10 @@ class ToolError(RuntimeError):
     pass
 
 
+class ReviewFailed(RuntimeError):
+    """No specialist agent could run (e.g. no API key, provider down): nothing honest to post."""
+
+
 @dataclass
 class ReviewResult:
     summary_markdown: str
@@ -100,7 +104,9 @@ def _comment_body(f: dict[str, Any]) -> str:
 
 
 def _render_summary(plan: dict[str, Any], kept: list[dict[str, Any]], rejected: int,
-                    verdict: str, lint: str, tests: str, agents: list[str]) -> str:
+                    verdict: str, lint: str, tests: str, agents: list[str],
+                    failed: list[str] | None = None) -> str:
+    failed = failed or []
     counts = {s: sum(1 for f in kept if f["severity"] == s) for s in SEVERITY_ORDER}
     lines = [
         "## 🧪 Pariksha AI Review",
@@ -115,11 +121,15 @@ def _render_summary(plan: dict[str, Any], kept: list[dict[str, Any]], rejected: 
         "|---|---|---|---|",
         f"| {counts['high']} | {counts['medium']} | {counts['low']} | {rejected} |",
     ]
+    if failed:
+        names = ", ".join(AGENT_LABEL.get(a, a) for a in failed)
+        lines += ["", f"> ⚠️ **Partial review:** the {names} agent(s) could not run this time, "
+                      "so their checks are missing. Re-run the workflow to get a full review."]
     if kept:
         lines += ["", "### Findings"]
         for f in kept:
             lines.append(f"- {SEVERITY_ICON[f['severity']]} `{f['file']}:{f['line']}` - {f['title']}")
-    else:
+    elif not failed:
         lines += ["", "✅ No problems worth flagging were found."]
     checks = [c for c in (lint, tests) if c]
     if checks:
@@ -131,7 +141,20 @@ def _render_summary(plan: dict[str, Any], kept: list[dict[str, Any]], rejected: 
     return "\n".join(lines)
 
 
-async def review_pr(
+async def review_pr(*args: Any, **kwargs: Any) -> ReviewResult:
+    """Run the whole review. Raises ReviewFailed if no agent could run."""
+    try:
+        return await _review_pr(*args, **kwargs)
+    except BaseExceptionGroup as group:  # the MCP client's task group wraps errors
+        inner: BaseException = group
+        while isinstance(inner, BaseExceptionGroup) and inner.exceptions:
+            inner = inner.exceptions[0]
+        if isinstance(inner, ReviewFailed | ToolError):
+            raise inner from None
+        raise
+
+
+async def _review_pr(
     repo: str,
     number: int,
     *,
@@ -238,14 +261,19 @@ async def review_pr(
             again = await asyncio.gather(*(ask(a) for a in retry), return_exceptions=True)
             outputs.update(zip(retry, again, strict=True))
 
+        failed: list[str] = []
         for agent, out in outputs.items():
             if isinstance(out, BaseException):
                 note(f"⚠️ {agent} agent failed: {out}")
+                failed.append(agent)
                 continue
             got = _normalize(out, agent, changed)
             findings += got
             note(f"🤖 {AGENT_LABEL[agent]} agent: {len(got)} finding(s)")
         note(f"⏱️ Specialists finished together in {time.monotonic() - t0:.0f}s")
+        if len(failed) == len(agents):
+            reason = next((str(o) for o in outputs.values() if isinstance(o, BaseException)), "")
+            raise ReviewFailed(f"every AI agent failed, so no review was posted. Cause: {reason}")
 
         # 4) VERIFIER filters false positives and duplicates.
         kept: list[dict[str, Any]] = []
@@ -272,12 +300,14 @@ async def review_pr(
                 kept = [f for f in findings if f["severity"] != "low"]
                 rejected = len(findings) - len(kept)
             note(f"✅ Verifier kept {len(kept)}, filtered {rejected}")
+        elif failed:
+            verdict = "No issues found by the agents that ran."
         else:
             verdict = "No issues found by the specialist agents."
         note(f"⏱️ AI review took {time.monotonic() - started_all:.0f}s in total")
 
         kept.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], f["file"], f["line"]))
-        summary = _render_summary(plan, kept, rejected, verdict, lint, tests, agents)
+        summary = _render_summary(plan, kept, rejected, verdict, lint, tests, agents, failed)
 
         # 5) Post through MCP.
         posted = None

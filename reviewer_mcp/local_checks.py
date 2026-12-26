@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 MAX_OUTPUT = 4000
+_PROGRESS = re.compile(r"^[.sFExX]+\s*(\[\s*\d+%\])?$")
 
 
 def workspace_root() -> Path:
@@ -88,4 +90,6 @@ def run_tests(repo_path: str, timeout_seconds: int = 300) -> str:
         return "TESTS: skipped (pytest not installed)"
     status = {0: "passed", 1: "FAILED", 2: "interrupted", 3: "internal error",
               4: "usage error", 5: "no tests collected"}.get(proc.returncode, f"exit {proc.returncode}")
-    return f"TESTS: {status}\n" + _tail(out)
+    # Drop pytest's progress-dot lines ("....s.. [ 42%]"); keep failures and the summary line.
+    useful = [ln for ln in out.splitlines() if ln.strip() and not _PROGRESS.match(ln.strip())]
+    return f"TESTS: {status}\n" + _tail("\n".join(useful))
