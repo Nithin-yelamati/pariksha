@@ -40,7 +40,7 @@ flowchart LR
 | Tool | What it does |
 |---|---|
 | `get_pull_request` | Gets the PR title, description, author, head commit and changed files |
-| `get_pr_diff` | Gets the diff with new-file line numbers (skips lock and generated files) |
+| `get_pr_diff` | Gets the diff with new-file line numbers, split into parts for large PRs (skips lock and generated files) |
 | `read_file` | Reads any repo file at any commit, for context |
 | `run_linter` | Runs `ruff` on changed Python files |
 | `run_tests` | Runs the project's `pytest` suite |
@@ -125,10 +125,23 @@ Providers and models are tried in order. If a model is rate-limited, overloaded 
 | Gemini | `gemini-flash-latest`, then `gemini-flash-lite-latest` | `GEMINI_MODEL` (comma list) |
 | Any OpenAI-compatible API (your own LLM router, Ollama, OpenRouter…) | — | `CUSTOM_LLM_URL`, `CUSTOM_LLM_MODEL` |
 
-One review uses about 5–7 LLM calls (planner, up to 3 specialists, verifier), well within free daily limits.
+A small PR uses about 5–7 LLM calls (planner, up to 3 specialists, verifier). A large PR is split into parts, and each part uses up to 3 specialist calls (more if an agent asks for extra files) plus a verifier call when there are findings, so very large PRs can hit free-tier limits.
 Free providers sometimes retire models. If you get a "model not found" error, set the `*_MODEL` variable to a current model.
 
 > Note: Gemini's free tier may use your prompts to improve Google's products. Use it with public code, or stick to Groq.
+
+---
+
+## Large pull requests
+
+Each agent reads about 24,000 characters of diff at a time. Larger PRs are split into parts, app code first, then tests and docs, and every part is reviewed.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PARIKSHA_DIFF_CHARS` | `24000` | Diff characters per part |
+| `PARIKSHA_MAX_PARTS` | `6` | Most parts to review in one PR |
+
+Every review shows its coverage. If a file can't be covered, or an agent fails on some files, the review names them and never says "No problems" about the PR.
 
 ---
 

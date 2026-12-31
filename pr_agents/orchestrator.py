@@ -1,7 +1,10 @@
 """The agent team. Every GitHub/test action goes through the MCP server's tools.
 
-Flow:  PLANNER -> gather evidence via MCP tools -> SPECIALISTS (bugs, security,
-quality; each may ask for more files once) -> VERIFIER -> post_review via MCP.
+Flow:  PLANNER -> gather evidence via MCP tools -> for each part of the diff: SPECIALISTS (bugs,
+security, quality; each may ask for more files once) -> VERIFIER -> post_review via MCP.
+
+Big PRs are split into parts so every file is reviewed. Anything that still can't be covered is
+named in the posted review.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from .llm import chat_json
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DIFF_BUDGET = int(os.environ.get("PARIKSHA_DIFF_CHARS", "24000"))
+MAX_PARTS = max(1, int(os.environ.get("PARIKSHA_MAX_PARTS", "6")))
 CONTEXT_FILE_CHARS = 6000
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 SEVERITY_ICON = {"high": "🔴", "medium": "🟠", "low": "🟡"}
@@ -47,6 +51,7 @@ class ReviewResult:
     rejected: int
     posted: dict[str, Any] | None = None
     log: list[str] = field(default_factory=list)
+    not_reviewed: list[str] = field(default_factory=list)
 
 
 def default_server() -> StdioServerParameters:
@@ -103,10 +108,17 @@ def _comment_body(f: dict[str, Any]) -> str:
     return body
 
 
+def _file_list(paths: list[str], limit: int = 15) -> str:
+    shown = ", ".join(f"`{p}`" for p in paths[:limit])
+    return shown + (f" and {len(paths) - limit} more" if len(paths) > limit else "")
+
+
 def _render_summary(plan: dict[str, Any], kept: list[dict[str, Any]], rejected: int,
                     verdict: str, lint: str, tests: str, agents: list[str],
-                    failed: list[str] | None = None) -> str:
-    failed = failed or []
+                    failed: dict[str, list[str]] | None = None, total_files: int = 0,
+                    parts: int = 1, not_reviewed: list[str] | None = None) -> str:
+    failed = failed or {}
+    not_reviewed = not_reviewed or []
     counts = {s: sum(1 for f in kept if f["severity"] == s) for s in SEVERITY_ORDER}
     lines = [
         "## 🧪 Pariksha AI Review",
@@ -121,15 +133,24 @@ def _render_summary(plan: dict[str, Any], kept: list[dict[str, Any]], rejected: 
         "|---|---|---|---|",
         f"| {counts['high']} | {counts['medium']} | {counts['low']} | {rejected} |",
     ]
+    if total_files:
+        lines += ["", f"**Coverage:** {total_files - len(not_reviewed)} of {total_files} file(s) "
+                      f"fully read, in {parts} part(s)."]
     if failed:
         names = ", ".join(AGENT_LABEL.get(a, a) for a in failed)
-        lines += ["", f"> ⚠️ **Partial review:** the {names} agent(s) could not run this time, "
-                      "so their checks are missing. Re-run the workflow to get a full review."]
+        missed = sorted({p for paths in failed.values() for p in paths})
+        where = f" on {_file_list(missed)}" if parts > 1 else ""
+        lines += ["", f"> ⚠️ **Partial review:** the {names} agent(s) could not run{where} this "
+                      "time, so their checks are missing. Re-run the workflow to get a full review."]
+    if not_reviewed:
+        lines += ["", f"> ⚠️ **Not fully reviewed ({len(not_reviewed)} of {total_files} files):** "
+                      f"{_file_list(not_reviewed)}. This PR is too large to cover completely. "
+                      "Split it, or raise `PARIKSHA_MAX_PARTS`."]
     if kept:
         lines += ["", "### Findings"]
         for f in kept:
             lines.append(f"- {SEVERITY_ICON[f['severity']]} `{f['file']}:{f['line']}` - {f['title']}")
-    elif not failed:
+    elif not failed and not not_reviewed:
         lines += ["", "✅ No problems worth flagging were found."]
     checks = [c for c in (lint, tests) if c]
     if checks:
@@ -185,15 +206,23 @@ async def _review_pr(
                     "repo": repo, "number": number, "summary": summary, "comments": []}))
             return ReviewResult(summary, [], 0, posted, steps)
 
-        diff = await _tool(client, "get_pr_diff",
-                           {"repo": repo, "number": number, "max_chars": DIFF_BUDGET})
+        split = json.loads(await _tool(client, "get_pr_diff", {
+            "repo": repo, "number": number, "max_chars": DIFF_BUDGET, "max_parts": MAX_PARTS}))
+        parts: list[dict[str, Any]] = split["parts"]
+        not_reviewed: list[str] = split["not_reviewed"]
+        if len(parts) > 1:
+            note(f"✂️ Large PR: reviewing it in {len(parts)} parts")
+        if not_reviewed:
+            note(f"⚠️ Not fully covered: {', '.join(not_reviewed)}")
+        if not parts:
+            raise ReviewFailed("GitHub returned no readable diff for this PR, so nothing was reviewed")
         header = (f"PR title: {pr['title']}\nPR description: {pr['body'][:1500] or '(none)'}\n"
                   f"Changed files: {', '.join(sorted(changed))}\n")
 
         started_all = time.monotonic()
         # 1) PLANNER decides which agents run and which extra files to read.
         try:
-            plan = llm(prompts.PLANNER, header + "\nDIFF:\n" + diff, max_tokens=1500)
+            plan = llm(prompts.PLANNER, header + "\nDIFF:\n" + parts[0]["diff"], max_tokens=1500)
             if not isinstance(plan, dict):
                 plan = {}
         except Exception as e:  # noqa: BLE001 - planner failure shouldn't kill the review
@@ -206,9 +235,9 @@ async def _review_pr(
 
         context: dict[str, str] = {}
 
-        async def read_context(paths: list[Any], limit: int) -> None:
+        async def read_context(paths: list[Any], limit: int, in_diff: set[str]) -> None:
             for path in [str(p) for p in paths if isinstance(p, str)][:limit]:
-                if path in context or path in changed:
+                if path in context or path in in_diff:
                     continue
                 try:
                     context[path] = await _tool(client, "read_file", {
@@ -218,7 +247,7 @@ async def _review_pr(
                 except ToolError:
                     note(f"   (could not read {path})")
 
-        await read_context(_as_list(plan.get("extra_files")), 3)
+        await read_context(_as_list(plan.get("extra_files")), 3, changed)
 
         # 2) Evidence from real tools (only when we have a local checkout).
         lint = tests = ""
@@ -229,85 +258,110 @@ async def _review_pr(
             tests = await _tool(client, "run_tests", {"repo_path": repo_path})
             note("🧪 " + tests.splitlines()[0])
 
-        def evidence() -> str:
-            parts = [header, f"Reviewer focus: {plan.get('focus', 'general review')}",
-                     "\nDIFF:\n" + diff]
-            if context:
-                parts.append("\nCONTEXT FILES (unchanged, for reference):\n"
-                             + "\n\n".join(context.values()))
+        def evidence(part: dict[str, Any], extra: list[str]) -> str:
+            out = [header, f"Reviewer focus: {plan.get('focus', 'general review')}"]
+            if len(parts) > 1:
+                out.append(f"This is part {parts.index(part) + 1} of {len(parts)} of a large PR. "
+                           f"Only judge the files in this part: {', '.join(part['files'])}")
+            out.append("\nDIFF:\n" + part["diff"])
+            files = [context[p] for p in [*base_context, *extra]]
+            if files:
+                out.append("\nCONTEXT FILES (for reference):\n" + "\n\n".join(files))
             if lint or tests:
-                parts.append(f"\nTOOL RESULTS:\n{lint}\n\n{tests}")
-            return "\n".join(parts)
+                out.append(f"\nTOOL RESULTS:\n{lint}\n\n{tests}")
+            return "\n".join(out)
 
-        # 3) SPECIALISTS run IN PARALLEL; each can request more files once (agentic tool use).
-        findings: list[dict[str, Any]] = []
-        t0 = time.monotonic()
-
-        async def ask(agent: str) -> Any:
-            return await asyncio.to_thread(llm, prompts.SPECIALISTS[agent], evidence())
-
-        first = await asyncio.gather(*(ask(a) for a in agents), return_exceptions=True)
-        outputs: dict[str, Any] = dict(zip(agents, first, strict=True))
-
-        retry: list[str] = []
-        for agent, out in outputs.items():
-            if isinstance(out, dict):
-                wanted = [p for p in _as_list(out.get("need_files")) if p not in context]
-                if wanted:
-                    note(f"🔁 {agent} agent asked for {wanted}")
-                    await read_context(wanted, 2)
-                    retry.append(agent)
-        if retry:
-            again = await asyncio.gather(*(ask(a) for a in retry), return_exceptions=True)
-            outputs.update(zip(retry, again, strict=True))
-
-        failed: list[str] = []
-        for agent, out in outputs.items():
-            if isinstance(out, BaseException):
-                note(f"⚠️ {agent} agent failed: {out}")
-                failed.append(agent)
-                continue
-            got = _normalize(out, agent, changed)
-            findings += got
-            note(f"🤖 {AGENT_LABEL[agent]} agent: {len(got)} finding(s)")
-        note(f"⏱️ Specialists finished together in {time.monotonic() - t0:.0f}s")
-        if len(failed) == len(agents):
-            reason = next((str(o) for o in outputs.values() if isinstance(o, BaseException)), "")
-            raise ReviewFailed(f"every AI agent failed, so no review was posted. Cause: {reason}")
-
-        # 4) VERIFIER filters false positives and duplicates.
+        base_context = list(context)
         kept: list[dict[str, Any]] = []
         rejected = 0
-        verdict = ""
-        if findings:
+        verdicts: list[str] = []
+        failed: dict[str, list[str]] = {}  # agent -> files it could not check
+        errors: list[BaseException] = []
+        answers = 0
+
+        # 3) SPECIALISTS run IN PARALLEL on each part; each can request more files once.
+        #    Parts run one after another to stay inside free-tier rate limits.
+        for index, part in enumerate(parts, 1):
+            in_part = set(part["files"])
+            label = f"[part {index}/{len(parts)}] " if len(parts) > 1 else ""
+            findings: list[dict[str, Any]] = []
+            extra: list[str] = []
+            t0 = time.monotonic()
+
+            async def ask(agent: str, text: str) -> Any:
+                return await asyncio.to_thread(llm, prompts.SPECIALISTS[agent], text)
+
+            text = evidence(part, extra)
+            first = await asyncio.gather(*(ask(a, text) for a in agents), return_exceptions=True)
+            outputs: dict[str, Any] = dict(zip(agents, first, strict=True))
+
+            retry: list[str] = []
+            for agent, out in outputs.items():
+                if isinstance(out, dict):
+                    wanted = [p for p in _as_list(out.get("need_files"))
+                              if isinstance(p, str) and p not in base_context]
+                    if wanted:
+                        note(f"🔁 {label}{agent} agent asked for {wanted}")
+                        await read_context(wanted, 2, in_part)
+                        extra += [p for p in wanted[:2] if p in context and p not in extra]
+                        retry.append(agent)
+            if retry:
+                text = evidence(part, extra)
+                again = await asyncio.gather(*(ask(a, text) for a in retry), return_exceptions=True)
+                outputs.update(zip(retry, again, strict=True))
+
+            for agent, out in outputs.items():
+                if isinstance(out, BaseException):
+                    note(f"⚠️ {label}{agent} agent failed: {out}")
+                    failed.setdefault(agent, []).extend(part["files"])
+                    errors.append(out)
+                    continue
+                answers += 1
+                got = _normalize(out, agent, in_part)
+                findings += got
+                note(f"🤖 {label}{AGENT_LABEL[agent]} agent: {len(got)} finding(s)")
+            note(f"⏱️ {label}Specialists finished together in {time.monotonic() - t0:.0f}s")
+            if not findings:
+                continue
+
+            # 4) VERIFIER filters false positives and duplicates.
+            part_kept: list[dict[str, Any]] = []
             candidates = [{"id": i, **{k: f[k] for k in ("agent", "file", "line", "severity",
                           "title", "explanation")}} for i, f in enumerate(findings)]
             try:
                 v = llm(prompts.VERIFIER, "CANDIDATE FINDINGS:\n" + json.dumps(candidates, indent=1)
-                        + "\n\nEVIDENCE:\n" + evidence(), max_tokens=2000)
-                verdict = str(v.get("verdict", "")) if isinstance(v, dict) else ""
+                        + "\n\nEVIDENCE:\n" + evidence(part, extra), max_tokens=2000)
+                if isinstance(v, dict) and v.get("verdict"):
+                    verdicts.append(str(v["verdict"]))
                 for k in _as_list(v.get("keep") if isinstance(v, dict) else None):
                     if isinstance(k, dict) and isinstance(k.get("id"), int) \
                             and 0 <= k["id"] < len(findings):
                         f = dict(findings[k["id"]])
                         sev = str(k.get("severity", f["severity"])).lower()
                         f["severity"] = sev if sev in SEVERITY_ORDER else f["severity"]
-                        if f not in kept:
-                            kept.append(f)
-                rejected = len(findings) - len(kept)
+                        if f not in part_kept:
+                            part_kept.append(f)
             except Exception as e:  # noqa: BLE001
-                note(f"⚠️ Verifier failed ({e}); keeping only high/medium findings")
-                kept = [f for f in findings if f["severity"] != "low"]
-                rejected = len(findings) - len(kept)
-            note(f"✅ Verifier kept {len(kept)}, filtered {rejected}")
-        elif failed:
-            verdict = "No issues found by the agents that ran."
+                note(f"⚠️ {label}Verifier failed ({e}); keeping only high/medium findings")
+                part_kept = [f for f in findings if f["severity"] != "low"]
+            kept += part_kept
+            rejected += len(findings) - len(part_kept)
+            note(f"✅ {label}Verifier kept {len(part_kept)}, filtered {len(findings) - len(part_kept)}")
+
+        if not answers:
+            reason = str(errors[0]) if errors else ""
+            raise ReviewFailed(f"every AI agent failed, so no review was posted. Cause: {reason}")
+        if verdicts:
+            verdict = " ".join(verdicts)
+        elif failed or not_reviewed:
+            verdict = "No issues found in the parts that were checked."
         else:
             verdict = "No issues found by the specialist agents."
         note(f"⏱️ AI review took {time.monotonic() - started_all:.0f}s in total")
 
         kept.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], f["file"], f["line"]))
-        summary = _render_summary(plan, kept, rejected, verdict, lint, tests, agents, failed)
+        summary = _render_summary(plan, kept, rejected, verdict, lint, tests, agents, failed,
+                                  len(changed), len(parts), not_reviewed)
 
         # 5) Post through MCP.
         posted = None
@@ -320,4 +374,4 @@ async def _review_pr(
                 "repo": repo, "number": number, "summary": summary, "comments": comments}))
             note(f"📬 Posted {posted.get('posted')} · {posted.get('url', '')}")
 
-    return ReviewResult(summary, kept, rejected, posted, steps)
+    return ReviewResult(summary, kept, rejected, posted, steps, not_reviewed)

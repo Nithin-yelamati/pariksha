@@ -16,7 +16,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import github_api as gh
-from .diff_utils import annotate_patch, commentable_lines, should_skip
+from .diff_utils import annotate_patch, commentable_lines, should_skip, split_diff
 from .local_checks import run_linter as _run_linter
 from .local_checks import run_tests as _run_tests
 
@@ -64,14 +64,18 @@ def get_pull_request(repo: str, number: int) -> str:
 
 
 @mcp.tool()
-def get_pr_diff(repo: str, number: int, max_chars: int = 40000) -> str:
+def get_pr_diff(repo: str, number: int, max_chars: int = 40000, max_parts: int = 0) -> str:
     """Get the PR diff, annotated with new-file line numbers, skipping lock/generated files.
 
     Args:
         repo: "owner/name"
         number: pull request number
         max_chars: stop adding files after this many characters
+        max_parts: if above 0, return JSON that covers the PR in up to this many parts of
+            max_chars each: {"parts": [{"files", "diff"}], "not_reviewed": [paths]}
     """
+    if max_parts > 0:
+        return json.dumps(split_diff(gh.get_pr_files(repo, number), max_chars, max_parts))
     parts: list[str] = []
     used = 0
     omitted: list[str] = []

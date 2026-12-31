@@ -11,7 +11,7 @@ import pytest
 from pr_agents import orchestrator
 from pr_agents.llm import extract_json
 from reviewer_mcp import github_api, local_checks
-from reviewer_mcp.diff_utils import annotate_patch, commentable_lines, should_skip
+from reviewer_mcp.diff_utils import annotate_patch, commentable_lines, should_skip, split_diff
 from reviewer_mcp.server import mcp
 
 PATCH = textwrap.dedent("""\
@@ -221,3 +221,85 @@ def test_test_output_drops_progress_dots(fake_repo):
     assert out.startswith("TESTS: passed") and "1 passed" in out
     assert not any(set(line.split("[")[0].strip()) <= set(".sFExX") and line.strip()
                    for line in out.splitlines()[1:] if "%" in line)
+
+
+def _big_file(name, lines, width=60):
+    body = "\n".join(f"+x{i} = '{'a' * width}'" for i in range(lines))
+    return {"filename": name, "status": "added", "additions": lines, "deletions": 0,
+            "patch": f"@@ -0,0 +1,{lines} @@\n{body}"}
+
+
+def test_split_diff_covers_every_line_within_budget():
+    files = [_big_file("tests/test_a.py", 30), _big_file("app/huge.py", 200), _big_file("app/b.py", 20)]
+    out = split_diff(files, 3000, 50)
+    assert out["not_reviewed"] == []
+    assert all(len(p["diff"]) <= 3000 for p in out["parts"])
+    text = "\n".join(p["diff"] for p in out["parts"])
+    for f in files:
+        assert f["filename"] in text
+    assert all(f"{n:>5} + x{n - 1} = " in text for n in range(1, 201))  # line numbers survive the cut
+    assert out["parts"][0]["files"] == ["app/huge.py"]  # app code first
+    assert out["parts"][-1]["files"] == ["tests/test_a.py"]  # tests last
+
+
+def test_split_diff_names_what_it_leaves_out():
+    files = [_big_file("app/a.py", 30), _big_file("app/huge.py", 200), _big_file("tests/test_a.py", 60),
+             {"filename": "app/no_patch.py", "status": "modified", "additions": 9000, "deletions": 0},
+             {"filename": "app/renamed.py", "status": "renamed", "additions": 0, "deletions": 0}]
+    out = split_diff(files, 3000, 2)
+    assert len(out["parts"]) == 2
+    assert {"app/huge.py", "app/no_patch.py", "tests/test_a.py"} <= set(out["not_reviewed"])
+    assert "app/a.py" not in out["not_reviewed"]
+
+
+def _run_big_pr(monkeypatch, files, max_parts, llm):
+    posted = []
+    _fake_pr(monkeypatch, posted)
+    monkeypatch.setattr(github_api, "get_pr_files", lambda r, n: files)
+    monkeypatch.setattr(orchestrator, "DIFF_BUDGET", 3000)
+    monkeypatch.setattr(orchestrator, "MAX_PARTS", max_parts)
+    result = asyncio.run(orchestrator.review_pr("x/y", 1, server=mcp, llm=llm, log=lambda m: None))
+    return posted[0], result
+
+
+def test_bug_in_a_late_file_is_found(monkeypatch):
+    late = _big_file("app/z.py", 5)
+    late["patch"] += "\n+PASSWORD = 'hunter2'"
+    late["additions"] = 6
+    files = [_big_file("app/a.py", 35), _big_file("app/b.py", 35), late]
+
+    def llm(system, user, **kw):
+        if "PLANNER" in system:
+            return {"agents": ["security"]}
+        if "SECURITY" in system and "hunter2" in user:
+            return {"findings": [{"file": "app/z.py", "line": 6, "severity": "high",
+                                  "title": "Hard-coded password"}]}
+        if "VERIFIER" in system:
+            assert "hunter2" in user  # the verifier sees the part the finding came from
+            return {"keep": [{"id": 0, "severity": "high"}], "verdict": "Remove the password."}
+        return {"findings": []}
+
+    body, result = _run_big_pr(monkeypatch, files, 6, llm)
+    assert [f["title"] for f in result.findings] == ["Hard-coded password"]
+    assert "3 of 3 file(s) fully read" in body and "Not fully reviewed" not in body
+
+
+def test_uncovered_files_are_named_never_called_clean(monkeypatch):
+    files = [_big_file("app/a.py", 35), _big_file("app/b.py", 35), _big_file("app/c.py", 35)]
+    body, result = _run_big_pr(monkeypatch, files, 2, lambda s, u, **kw: {"findings": []})
+    assert result.not_reviewed == ["app/c.py"]
+    assert "Not fully reviewed (1 of 3 files)" in body and "`app/c.py`" in body
+    assert "No problems worth flagging" not in body
+
+
+def test_failure_on_one_part_names_its_files(monkeypatch):
+    files = [_big_file("app/a.py", 35), _big_file("app/b.py", 35)]
+
+    def llm(system, user, **kw):
+        if "BUG HUNTER" in system and "part 2 of 2" in user:
+            raise RuntimeError("429 rate limit")
+        return {"findings": []}
+
+    body, _ = _run_big_pr(monkeypatch, files, 6, llm)
+    assert "Partial review" in body and "Bug agent(s) could not run on `app/b.py`" in body
+    assert "No problems worth flagging" not in body
