@@ -11,6 +11,26 @@ That same server also works in Claude Desktop, Cursor or VS Code.
 
 ---
 
+## See it in action
+
+These are real screenshots of Pariksha reviewing [a demo pull request](https://github.com/Nithin-yelamati/pariksha/pull/1) with bugs added on purpose.
+
+**The review summary**
+
+![Pariksha's review summary: 3 high and 1 medium finding, 1 filtered by the verifier](docs/images/review-summary.png)
+
+**Comments on the exact lines**
+
+| Hard-coded API key | SQL injection |
+|---|---|
+| ![Inline comment on a hard-coded API key](docs/images/finding-api-key.png) | ![Inline comment on an SQL injection risk](docs/images/finding-sql-injection.png) |
+
+![Inline comment on a loop that skips the first order and can divide by zero](docs/images/finding-off-by-one.png)
+
+It isn't perfect: it missed that `get_user` crashes when no user is found, and the Quality agent failed during this run. Reviews now show a warning when an agent fails.
+
+---
+
 ## How it works
 
 ```mermaid
